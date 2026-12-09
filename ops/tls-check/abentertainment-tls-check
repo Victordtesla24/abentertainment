@@ -18,6 +18,7 @@ A line starts with OK, WARN or FAIL.  Exit code: 0 all OK, 1 at least one WARN, 
 Fix for a changed Hostinger egress address: edit trustedIPs in /docker/traefik-vplw/docker-compose.yml and `docker compose up -d`.
 """
 import datetime as dt
+import gzip
 import ipaddress
 import json
 import os
@@ -123,6 +124,20 @@ def canary_addresses(lines, since):
     return seen
 
 
+def access_lines(raw_lines, since):
+    """docker json-file records -> Traefik's own lines written at or after `since` (ISO string); undecodable records
+    (e.g. the NUL-filled record an abrupt power-off leaves behind) are skipped instead of ending the read."""
+    out = []
+    for raw in raw_lines:
+        try:
+            rec = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and str(rec.get("time", "")) >= since and str(rec.get("log", "")).startswith("{"):
+            out.append(rec["log"].strip())
+    return out
+
+
 def egress_status(seen, trusted_nets):
     """seen = {address: count} logged for the canary request window."""
     if not trusted_nets:
@@ -174,6 +189,10 @@ def self_test():
     assert listeners_status(["LISTEN 0 4096 187.77.12.13:3000 0.0.0.0:*"])[0] == "FAIL"
     assert listeners_status(["LISTEN 0 4096 [::1]:3000 [::]:*", "LISTEN 0 128 0.0.0.0:22 0.0.0.0:*"])[0] == "OK"
     assert parse_client_host("[2a02::1]:47958") == "2a02::1" and parse_client_host("1.2.3.4:80") == "1.2.3.4"
+    rec = lambda t, log: json.dumps({"log": log + "\n", "stream": "stdout", "time": t})
+    got = access_lines([rec("2026-12-06T21:11:25Z", mk("82.180.172.143:1")), "\x00" * 200 + rec("2026-12-06T21:15:32Z", "{}"),
+                        rec("2026-12-08T04:26:47Z", mk("82.180.172.143:2")), rec("2026-12-08T04:26:48Z", "plain text")], "2026-12-08T04:26:46")
+    assert got == [mk("82.180.172.143:2")], got                                 # a corrupt record does not end the read
     print("self-test ok")
 
 
@@ -235,11 +254,23 @@ def live_trusted_nets():
     return nets
 
 
+def traefik_log(since):
+    """Traefik's access-log lines since `since` (datetime), read from the json-file log itself: `docker logs --since`
+    returns nothing at all once the file holds one undecodable record (seen after the 2026-12-06 21:15 power-off)."""
+    rc, path, _ = sh(["docker", "inspect", "--format", "{{.LogPath}}", TRAEFIK])
+    path, iso = path.strip(), since.strftime("%Y-%m-%dT%H:%M:%S.%f")
+    lines = []
+    for name, opener in ((path + ".1.gz", gzip.open), (path + ".1", open), (path, open)):
+        if os.path.exists(name):
+            with opener(name, "rt", encoding="utf-8", errors="replace") as fh:
+                lines += access_lines(fh, iso)
+    return lines
+
+
 def check_egress(emit):
     nets = live_trusted_nets()
     # informational summary of the last 24 h
-    rc, out, err = sh("docker logs --since 24h %s 2>&1" % TRAEFIK, timeout=120)
-    lines = [l for l in out.splitlines() if l.startswith("{")]
+    lines = traefik_log(dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=24))
     stats = classify_clients(lines, nets)
     emit("INFO", "egress24h", "last 24 h on the API host: %d from the trusted address, %d local probes, %d direct hits from %d other addresses "
          "(scanners are normal: the host name is in certificate transparency logs)" % (stats["trusted"], stats["local"], sum(stats["other"].values()), len(stats["other"])))
@@ -252,8 +283,7 @@ def check_egress(emit):
         emit("FAIL", "egress", "canary request to the public site failed: %s" % str(exc)[:160])
         return
     time.sleep(2)
-    rc, out, err = sh("docker logs --since 20s %s 2>&1" % TRAEFIK, timeout=60)
-    status, msg = egress_status(canary_addresses([l for l in out.splitlines() if l.startswith("{")], since), nets)
+    status, msg = egress_status(canary_addresses(traefik_log(since - dt.timedelta(seconds=20)), since), nets)
     emit(status, "egress", "%s [trusted %s]" % (msg, ",".join(str(n) for n in nets) or "none"))
 
 
