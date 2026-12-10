@@ -8,8 +8,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint src/",
-    "test": "playwright test",
-    "test:ui": "playwright test --ui",
+    "test": "node --test tests/*.test.mjs",
     "build:export": "node scripts/build-static-export.mjs"
   },
   "dependencies": {
@@ -38,7 +37,6 @@
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.5",
-    "@playwright/test": "^1.50.0",
     "@tailwindcss/postcss": "^4.0.0",
     "@types/node": "^22.0.0",
     "@types/react": "^19.0.0",
